@@ -11,8 +11,10 @@ own access token and caches the answer:
 - while the Platform cannot be reached, the last answer is used for at most
   'stale_max' seconds, and the Platform is asked again only every
   'retry_after' seconds, so a login never waits on a known outage twice;
-- an answer that refuses the token (401, 403, 404) wipes the cache: the
-  server was revoked or removed, and nothing should open a tunnel any more.
+- an answer from the Platform's API that refuses the token (401, 403, 404)
+  wipes the cache: the server was revoked or removed, and nothing should open
+  a tunnel any more. The same codes from a proxy in front of it (Cloudflare)
+  count as an outage.
 
 Prints nothing and exits 0 on any error: an empty answer denies the login.
 Standard library only; run with -I so nothing on the path is imported.
@@ -31,6 +33,7 @@ import urllib.error
 import urllib.request
 
 CONFIG_PATH = "/etc/dblab-tunnel/keys.conf"
+USER_AGENT = "dblab-tunnel-keys/1.0"
 KEY_TYPES = (
     "ssh-ed25519",
     "ssh-rsa",
@@ -97,6 +100,24 @@ def remove(path):
         pass
 
 
+def platform_refused(err):
+    """True when a 401, 403 or 404 comes from the Platform's API, not from a proxy in front of it.
+
+    The API answers a refused token with a JSON object (PostgREST's 'code', 'message', 'details',
+    'hint'). Cloudflare's own blocks also use these codes (403 'error code: 1010' for a client it
+    does not like) and come as text or as JSON with an 'error_code'; they say nothing about the
+    token, so they count as an outage and keep the last answer.
+    """
+    if err.code not in (401, 403, 404):
+        return False
+    try:
+        body = json.loads(err.read(1 << 16).decode("utf-8"))
+    except Exception:  # noqa: BLE001 - an unreadable body is not the Platform's refusal
+        return False
+    return (isinstance(body, dict) and "error_code" not in body
+            and any(k in body for k in ("code", "message", "details", "hint")))
+
+
 def fetch(conf, token):
     """('ok', keys) | ('refused', None) | ('unavailable', None)."""
     req = urllib.request.Request(
@@ -107,13 +128,16 @@ def fetch(conf, token):
             "Content-Type": "application/json",
             "Accept": "application/json",
             "access-token": token,
+            # Cloudflare in front of postgres.ai blocks urllib's default 'Python-urllib/3.x'
+            # (403, error 1010), so every login would be denied.
+            "User-Agent": USER_AGENT,
         },
     )
     try:
         with urllib.request.urlopen(req, timeout=conf["timeout"]) as resp:
             body = json.loads(resp.read(1 << 20).decode("utf-8"))
     except urllib.error.HTTPError as e:
-        return ("refused", None) if e.code in (401, 403, 404) else ("unavailable", None)
+        return ("refused", None) if platform_refused(e) else ("unavailable", None)
     except (urllib.error.URLError, OSError, ValueError):
         return "unavailable", None
     keys = body.get("keys") if isinstance(body, dict) else None
