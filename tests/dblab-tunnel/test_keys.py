@@ -53,16 +53,19 @@ def bare(key_text):
 
 class StubPlatform(http.server.BaseHTTPRequestHandler):
     status = 200
-    body = {"keys": []}
+    body = {"keys": []}  # bytes are sent as they are, with content_type
+    content_type = "application/json"
     calls = []
 
     def do_POST(self):  # noqa: N802 - http.server's naming
         length = int(self.headers.get("Content-Length", "0"))
         self.rfile.read(length)
-        StubPlatform.calls.append({"path": self.path, "token": self.headers.get("access-token")})
-        payload = json.dumps(StubPlatform.body).encode()
+        StubPlatform.calls.append({"path": self.path, "token": self.headers.get("access-token"),
+                                   "user_agent": self.headers.get("User-Agent")})
+        body = StubPlatform.body
+        payload = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(StubPlatform.status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", StubPlatform.content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -106,6 +109,7 @@ class KeysCommandTest(unittest.TestCase):
         self.patch.start()
         StubPlatform.status = 200
         StubPlatform.body = {"keys": []}
+        StubPlatform.content_type = "application/json"
         StubPlatform.calls = []
         self.k1 = make_key()
         self.k2 = make_key("ssh-rsa", comment="")
@@ -136,7 +140,13 @@ class KeysCommandTest(unittest.TestCase):
         StubPlatform.body = {"keys": [self.k1]}
         self.run_main("dblab-tunnel")
         self.assertEqual(StubPlatform.calls,
-                         [{"path": "/api/general/rpc/dblab_tunnel_keys_fetch", "token": "box-token"}])
+                         [{"path": "/api/general/rpc/dblab_tunnel_keys_fetch", "token": "box-token",
+                           "user_agent": "dblab-tunnel-keys/1.0"}])
+
+    def test_does_not_send_urllibs_default_user_agent(self):
+        # Cloudflare in front of postgres.ai answers 'Python-urllib/3.x' with 403 (error 1010).
+        self.run_main("dblab-tunnel")
+        self.assertNotIn("python", StubPlatform.calls[0]["user_agent"].lower())
 
     def test_any_other_user_gets_nothing_and_nothing_is_asked(self):
         StubPlatform.body = {"keys": [self.k1]}
@@ -207,11 +217,56 @@ class KeysCommandTest(unittest.TestCase):
                         pass
                 self.at(1000)
                 StubPlatform.status = status
+                StubPlatform.body = {"code": "PT%d" % status, "message": "Unauthorized",
+                                     "details": "Invalid API token.", "hint": None}
                 self.assertEqual(self.at(1100), [])
                 self.assertFalse(os.path.exists(os.path.join(self.cache_dir, "keys.json")))
                 # and stays denied while the Platform is down afterwards
                 StubPlatform.status = 503
                 self.assertEqual(self.at(1200), [])
+
+    def test_the_gateways_invalid_token_reply_is_a_refusal(self):
+        StubPlatform.body = {"keys": [self.k1]}
+        self.at(1000)
+        StubPlatform.status = 401
+        StubPlatform.body = {"hint": "Please check validity of token", "details": "Invalid token"}
+        self.assertEqual(self.at(1100), [])
+        self.assertFalse(os.path.exists(os.path.join(self.cache_dir, "keys.json")))
+
+    def test_a_proxy_block_is_an_outage_not_a_refusal(self):
+        # What Cloudflare sends when it blocks the client: the same codes, but not the API's JSON.
+        blocks = [
+            (403, "text/plain; charset=UTF-8", b"error code: 1010"),
+            (403, "application/json", json.dumps({
+                "type": "https://developers.cloudflare.com/support/troubleshooting/"
+                        "http-status-codes/cloudflare-1xxx-errors/error-1010/",
+                "title": "Error 1010: Access denied", "status": 403, "error_code": 1010,
+                "detail": "The site owner has blocked access based on your browser's signature.",
+            }).encode()),
+            (404, "text/html", b"<html><body>Not Found</body></html>"),
+            (401, "application/json", b"{not json"),
+            (403, "application/json", json.dumps({"keys": []}).encode()),
+        ]
+        for status, ctype, body in blocks:
+            with self.subTest(status=status, body=body[:30]):
+                StubPlatform.status = 200
+                StubPlatform.content_type = "application/json"
+                StubPlatform.body = {"keys": [self.k1]}
+                for name in ("keys.json", "failed.json"):
+                    try:
+                        os.unlink(os.path.join(self.cache_dir, name))
+                    except OSError:
+                        pass
+                self.at(1000)
+                StubPlatform.status, StubPlatform.content_type, StubPlatform.body = status, ctype, body
+                self.assertEqual(self.at(1100), [bare(self.k1)])
+                self.assertTrue(os.path.exists(os.path.join(self.cache_dir, "keys.json")))
+
+    def test_a_proxy_block_without_a_last_answer_denies(self):
+        StubPlatform.status = 403
+        StubPlatform.content_type = "text/plain"
+        StubPlatform.body = b"error code: 1010"
+        self.assertEqual(self.at(1000), [])
 
     def test_a_reply_without_a_key_list_is_an_outage_not_an_empty_list(self):
         StubPlatform.body = {"keys": [self.k1]}
