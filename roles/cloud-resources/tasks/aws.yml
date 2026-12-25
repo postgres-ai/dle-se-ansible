@@ -237,11 +237,13 @@
               volume_type: gp3
               volume_size: "{{ system_volume_size }}"  # system disk size
               delete_on_termination: true
+              encrypted: true
           - device_name: /dev/sdb
             ebs:
               volume_type: "{{ volume_type if volume_type | default('', true) | length > 0 else 'gp3' }}"
               volume_size: "{{ volume_size | int }}"
               delete_on_termination: true
+              encrypted: true
         resource_tags: "{{ aws_resource_tags }}"
       register: ec2_result
       until:
