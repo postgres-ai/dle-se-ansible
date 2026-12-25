@@ -412,6 +412,23 @@
         fail_msg: "own={{ own_sg | to_json }} shared={{ shared_sg | to_json }}"
         quiet: true
 
+- name: "Cloud deploy | AWS volumes are encrypted"
+  hosts: localhost
+  gather_facts: false
+  vars:
+    aws: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../../roles/cloud-resources/tasks/aws.yml') | from_yaml }}"
+    aws_tasks: "{{ aws | selectattr('block', 'defined') | map(attribute='block') | flatten }}"
+    create: "{{ aws_tasks | selectattr('name', 'search', 'Create or modify EC2 instance') | first }}"
+    volumes: "{{ create['amazon.aws.ec2_instance'].volumes }}"
+  tasks:
+    - name: "Assert: the system disk and the data disk are created encrypted"
+      ansible.builtin.assert:
+        that:
+          - volumes | map(attribute='device_name') | list == ['/dev/sda1', '/dev/sdb']
+          - volumes | map(attribute='ebs.encrypted', default=false) | list == [true, true]
+        fail_msg: "volumes={{ volumes | to_json }}"
+        quiet: true
+
 # platform-all#925: set_fact cannot override an extra-var, so the role never "replaces" a variable the
 # Platform sends (the ubuntu-24.04 image name stayed in place and EC2 refused it).
 - name: "Cloud deploy | no set_fact of a variable the Platform sends"
